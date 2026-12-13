@@ -34,7 +34,29 @@ var TRAVEL_ROLES = { '役員': 1, '管理職': 1, '一般': 1 };
 var TRAVEL_DEFAULT_ROLES = { kajiwara: '役員' };
 // 種別（画面で選ぶ）。日当が付くのは宿泊出張だけで、承認されて初めて支給対象になる
 // 「日帰り出張」は当社には無いので種別に持たない（2026-11 決定）。日帰りの移動はすべて「交通費」
-var TRAVEL_KINDS = { '交通費': 1, '宿泊出張': 1, '海外出張': 1 };
+var TRAVEL_KINDS = { '交通費': 1, '宿泊出張': 1, '海外出張': 1, '立替経費': 1 };
+// 立替経費（スタッフが自分のお金で払った経費）の内容 → 経費表への記録先（2026-12 追加）。
+// 接待・会議は「経費表2（接待交際費）」、それ以外は「経費表（備品関係）」。内容項目・経理項目は既存行の使い方に合わせた
+var TRAVEL_KEIHI_DB = {
+  '経費表': '0b9f3dda35794a108dbab8c2e78183d5',
+  '経費表2': '8c38b7626fe249488af442310b9e77e1'
+};
+var TRAVEL_TATEKAE_ITEMS = {
+  '備品・消耗品': { db: '経費表', item: '備品', account: '消耗品費' },
+  '梱包材': { db: '経費表', item: '梱包費', account: '消耗品費' },
+  '送料': { db: '経費表', item: '送料', account: '荷造運賃' },
+  '書籍・資料': { db: '経費表', item: '書籍', account: '新聞図書費' },
+  'セミナー・勉強会': { db: '経費表', item: 'セミナー', account: '新聞図書費' },
+  '通信費': { db: '経費表', item: '通信費', account: '通信費' },
+  'サンプル': { db: '経費表', item: 'サンプル', account: '消耗品費' },
+  '催事用品': { db: '経費表', item: '催事用', account: '消耗品費' },
+  '証明書・印紙': { db: '経費表', item: '証明書', account: '租税公課' },
+  '駐車場・高速代': { db: '経費表', item: '交通費', account: '旅費交通費' },
+  '接待・手土産': { db: '経費表2', item: '接待費', account: '接待交際費' },
+  '会議・カフェ': { db: '経費表2', item: '会議室', account: '会議費' },
+  'その他': { db: '経費表', item: '', account: '' }
+};
+var TRAVEL_TATEKAE_PAY = '立替';
 var TRAVEL_MODES = { '電車': 1, 'バス': 1, 'タクシー': 1, '新幹線': 1, '飛行機': 1, '車': 1, 'その他': 1 };
 // 領収書の撮影が必須の移動手段（宿泊がある場合も必須）
 var TRAVEL_RECEIPT_MODES = { 'タクシー': 1, '新幹線': 1, '飛行機': 1 };
@@ -520,6 +542,9 @@ function travelToTrip_(page) {
     history: travelPlain_(p['承認履歴']),
     event_id: travelPlain_(p['予定ID']),
     idempotency_key: travelPlain_(p['冪等キー']),
+    vendor: travelPlain_(p['支払先']),
+    expense_item: travelSelect_(p['経費内容']) || '',
+    keihi_url: (p['経費表URL'] && p['経費表URL'].url) || '',
     total: transport + fuel + daily + lodging + other,
     url: 'https://www.notion.so/' + String(page.id).replace(/-/g, '')
   };
@@ -553,6 +578,7 @@ function travelSaveTrip_(token, entry, me) {
 
   var kind = String(entry.kind || '').trim();
   if (!TRAVEL_KINDS[kind]) throw new Error('種別を選んでください');
+  if (kind === '立替経費') return travelSaveTatekae_(token, entry, me, status, current);
   var tripDate = String(entry.trip_date || '').trim();
   if (!travelIsDate_(tripDate)) throw new Error('日付を入れてください');
   var destination = String(entry.destination || '').trim();
@@ -724,7 +750,12 @@ function travelSetStatus_(token, update, me) {
 
   props['ステータス'] = { select: { name: next } };
   props['承認履歴'] = travelRich_(travelAppendHistory_(trip.history, label, me));
-  return travelToTrip_(travelNotion_(token, 'patch', '/pages/' + pageId, { properties: props }));
+  var saved = travelToTrip_(travelNotion_(token, 'patch', '/pages/' + pageId, { properties: props }));
+  // 立替経費は経理承認の時点で経費表にも1行入れる（失敗しても承認は取り消さない。支払済にするときにもう一度試す）
+  if (saved.kind === '立替経費' && (next === '経理承認済' || next === '支払済') && !saved.keihi_url) {
+    saved = travelPostKeihi_(token, saved, me);
+  }
+  return saved;
 }
 
 function travelBulkStatus_(token, ids, status, me) {
@@ -747,6 +778,175 @@ function travelRemoveTrip_(token, pageId, me) {
   if (trip.status !== '下書') throw new Error('下書だけ削除できます');
   travelNotion_(token, 'patch', '/pages/' + pageId, { archived: true });
   return pageId;
+}
+
+// ==================== 立替経費 ====================
+
+/**
+ * 立替経費の保存。1枚の領収書＝1行。金額は「その他経費」に入れる（合計の数式がそのまま使える）。
+ * 領収書の写真は提出時に必須。
+ */
+function travelSaveTatekae_(token, entry, me, status, current) {
+  var tripDate = String(entry.trip_date || '').trim();
+  if (!travelIsDate_(tripDate)) throw new Error('日付を入れてください');
+  var vendor = String(entry.vendor || '').trim().slice(0, 200);
+  if (status === '提出' && !vendor) throw new Error('支払先（お店の名前）を入れてください');
+  var item = String(entry.expense_item || '').trim();
+  if (item && !TRAVEL_TATEKAE_ITEMS[item]) throw new Error('内容が不正です');
+  if (status === '提出' && !item) throw new Error('内容を選んでください');
+  var purpose = String(entry.purpose || '').trim();
+  if (status === '提出' && !purpose) throw new Error('目的を入れてください');
+  var amount = travelNum_(entry.other_cost, '金額');
+  if (amount > 1000000) throw new Error('金額が大きすぎます。経理に相談してください');
+  if (status === '提出' && amount <= 0) throw new Error('金額を入れてください');
+
+  var images = entry.receipts || [];
+  if (images.length > TRAVEL_MAX_RECEIPTS) throw new Error('領収書は一度に' + TRAVEL_MAX_RECEIPTS + '枚までです');
+  var haveReceipts = (current ? current.receipt_count : 0) + images.length;
+  if (status === '提出' && haveReceipts < 1) throw new Error('立替経費は領収書の写真が必要です');
+
+  var idem = current ? current.idempotency_key : String(entry.client_key || '').slice(0, 80);
+  if (!current) {
+    if (!idem) idem = tripDate + '|' + me.username + '|' + Utilities.getUuid();
+    var dup = travelNotion_(token, 'post', '/databases/' + TRAVEL_LEDGER_DB_ID + '/query', {
+      page_size: 1,
+      filter: { property: '冪等キー', rich_text: { equals: idem } }
+    });
+    if (dup.results && dup.results.length) return travelToTrip_(dup.results[0]);
+  }
+
+  var props = {
+    'タイトル': travelTitle_(tripDate + ' ' + me.display + ' 立替 ' + (vendor || '')),
+    '出張日': { date: { start: tripDate } },
+    '申請者': travelRich_(me.display),
+    '申請者ID': travelRich_(me.username),
+    '種別': { select: { name: '立替経費' } },
+    '支払先': travelRich_(vendor),
+    '経費内容': item ? { select: { name: item } } : { select: null },
+    '出発地': travelRich_(''),
+    '行き先': travelRich_(''),
+    '用件': travelRich_(purpose),
+    'メモ': travelRich_(entry.memo || ''),
+    '移動手段': { select: null },
+    '往復': { checkbox: false },
+    '区分': { select: null },
+    '役職': { select: { name: me.role } },
+    '規定マスタ': { relation: [] },
+    '泊数': { number: 0 },
+    '交通費': { number: 0 },
+    '燃料費相当': { number: 0 },
+    '日当': { number: 0 },
+    '宿泊料': { number: 0 },
+    '宿泊実費': { number: 0 },
+    'その他経費': { number: amount },
+    '距離km': { number: 0 },
+    '領収書枚数': { number: haveReceipts },
+    'ステータス': { select: { name: status } },
+    '予定ID': travelRich_(String(entry.event_id || (current && current.event_id) || '').slice(0, 300)),
+    '冪等キー': travelRich_(idem)
+  };
+  if (status === '提出') {
+    props['申請日'] = { date: { start: travelToday_() } };
+    props['差戻し理由'] = travelRich_('');
+    props['承認履歴'] = travelRich_(travelAppendHistory_(current ? current.history : '', '提出', me));
+  }
+
+  var uploads = [];
+  for (var i = 0; i < images.length; i++) {
+    uploads.push(travelNotionUpload_(token, travelImageBlob_(images[i], 'tatekae-' + tripDate + '-' + (i + 1) + '.jpg')));
+  }
+  var page;
+  if (current) {
+    page = travelNotion_(token, 'patch', '/pages/' + current.id, { properties: props });
+  } else {
+    page = travelNotion_(token, 'post', '/pages', {
+      parent: { database_id: TRAVEL_LEDGER_DB_ID },
+      properties: props
+    });
+  }
+  if (uploads.length) {
+    travelNotion_(token, 'patch', '/blocks/' + page.id + '/children', {
+      children: uploads.map(function (id) {
+        return { object: 'block', type: 'image', image: { type: 'file_upload', file_upload: { id: id } } };
+      })
+    });
+  }
+  return travelToTrip_(page);
+}
+
+/**
+ * 経理承認された立替経費を経費表（または経費表2）に1行入れ、その行のURLを出張台帳に残す。
+ * 二重に入らないよう、出張台帳の行のURLを「テキスト」に書き、同じURLの行があればそれを使う。
+ * 失敗しても例外は投げず、承認履歴に残して trip.keihi_error で画面に知らせる。
+ */
+function travelPostKeihi_(token, trip, me) {
+  try {
+    var map = TRAVEL_TATEKAE_ITEMS[trip.expense_item] || TRAVEL_TATEKAE_ITEMS['その他'];
+    var dbId = TRAVEL_KEIHI_DB[map.db];
+    var marker = '出張台帳: ' + trip.url;
+
+    var found = travelNotion_(token, 'post', '/databases/' + dbId + '/query', {
+      page_size: 1,
+      filter: { property: 'テキスト', rich_text: { contains: trip.url } }
+    });
+    var row = found.results && found.results[0];
+    if (!row) {
+      // 領収書の写真を出張台帳のページから取り直して、経費表の行にも付ける
+      var blocks = travelNotion_(token, 'get', '/blocks/' + trip.id + '/children?page_size=100', null);
+      var uploads = [];
+      (blocks.results || []).forEach(function (b) {
+        if (b.type !== 'image' || !b.image || uploads.length >= TRAVEL_MAX_RECEIPTS) return;
+        var url = (b.image.file && b.image.file.url) || '';
+        if (!url) return;
+        var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+        if (res.getResponseCode() >= 300) return;
+        var blob = res.getBlob().setName('tatekae-' + trip.trip_date + '-' + (uploads.length + 1) + '.jpg');
+        uploads.push(travelNotionUpload_(token, blob));
+      });
+
+      var text = [
+        '立替経費（' + trip.applicant + '）',
+        '目的: ' + (trip.purpose || ''),
+        trip.memo ? 'メモ: ' + trip.memo : '',
+        marker
+      ].filter(function (x) { return x; }).join('\n');
+      var props = {
+        'Name': travelTitle_((trip.vendor || '立替経費') + '（' + trip.applicant + ' 立替）'),
+        '日付': { date: { start: trip.trip_date } },
+        '単価': { number: trip.other_cost || 0 },
+        '数量': { number: 1 },
+        '支払形態': { select: { name: TRAVEL_TATEKAE_PAY } },
+        'テキスト': travelRich_(text)
+      };
+      if (map.item) props['内容項目'] = { select: { name: map.item } };
+      if (map.account) props['経理項目'] = { select: { name: map.account } };
+      var body = { parent: { database_id: dbId }, properties: props };
+      if (uploads.length) {
+        body.children = uploads.map(function (id) {
+          return { object: 'block', type: 'image', image: { type: 'file_upload', file_upload: { id: id } } };
+        });
+      }
+      row = travelNotion_(token, 'post', '/pages', body);
+    }
+    var rowUrl = row.url || ('https://www.notion.so/' + String(row.id).replace(/-/g, ''));
+    var page = travelNotion_(token, 'patch', '/pages/' + trip.id, {
+      properties: {
+        '経費表URL': { url: rowUrl },
+        '承認履歴': travelRich_(travelAppendHistory_(trip.history, map.db + 'に記録', me))
+      }
+    });
+    return travelToTrip_(page);
+  } catch (err) {
+    var msg = String(err && err.message ? err.message : err).slice(0, 200);
+    try {
+      var p2 = travelNotion_(token, 'patch', '/pages/' + trip.id, {
+        properties: { '承認履歴': travelRich_(travelAppendHistory_(trip.history, '経費表への記録に失敗: ' + msg, me)) }
+      });
+      trip = travelToTrip_(p2);
+    } catch (e2) { /* 履歴も書けなければ画面への知らせだけ */ }
+    trip.keihi_error = '経費表への記録に失敗しました。承認はできています。（' + msg + '）';
+    return trip;
+  }
 }
 
 // ==================== 領収書 ====================
@@ -966,6 +1166,7 @@ function travelBootstrap_(token, me) {
       max_receipts: TRAVEL_MAX_RECEIPTS,
       modes: Object.keys(TRAVEL_MODES),
       kinds: Object.keys(TRAVEL_KINDS),
+      tatekae_items: Object.keys(TRAVEL_TATEKAE_ITEMS),
       statuses: TRAVEL_STATUSES,
       keywords: '出張・訪問・往訪・展示会・視察・商談・納品'
     }
